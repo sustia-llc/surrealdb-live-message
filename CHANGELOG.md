@@ -16,7 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the jobs in flight. The example exits non-zero unless every job ran once, on
   a pool thread, within the bound. `tokio-rayon` is a new dev-dependency.
 - An integration scenario: a parent cancel during a stalled `Agent::new`
-  returns `Cancelled { agent: Some(<that agent>) }` within 2 s (#12).
+  returns `Cancelled { agent: Some(<that agent>) }` within 7 s of the cancel,
+  with the agent's read stalled for 10 s (#12). Known gaps: #29.
 - A README section on the worker stack size.
 
 ### Changed
