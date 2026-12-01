@@ -64,7 +64,7 @@ Since the 2026-04 library-first refactor, the library exposes a `Coalition<T: Su
 **`Coalition<T>`** holds a registry, a `TaskTracker`, a root `CancellationToken` and a per-spawn `child_token()`. Its startup and shutdown follow these rules:
 
 - `new()` performs a oneshot readiness handshake with every listen loop before it returns, so the first `Agent::send` after `Coalition::new()` is guaranteed to be observed.
-- No delivery reaches the bus before `new()` returns `Ok`. Each loop waits at its ready point for a start signal, which `new()` sends once every loop is ready.
+- No delivery reaches the bus before `Coalition::new` sends the start signal. Each loop waits at its ready point for a start signal, which `new()` sends once every loop is ready. So no delivery is receivable before `new()` returns `Ok`, because only the returned `Coalition` holds the receiver.
 - A failed `new()` moves no cursor past a message that was not on the bus.
 - Each database call of `Agent::new`, each changefeed page among them, is bounded by the ready timeout (`Error::AgentCreateTimeout`).
 - Each listen-loop startup await is raced against the token and covered by the readiness wait (`Error::ReadyTimeout`). So a startup database call that never completes does not stop `new()` from returning an error.
@@ -156,7 +156,7 @@ SELECT * FROM message;
 
 ## Examples
 
-`cargo run` (above) is the minimal demo, with bare `ctrl_c`. Seven runnable
+`cargo run` (above) is the minimal demo, with bare `ctrl_c`. Eight runnable
 examples live in `examples/`. Each needs Docker, and each spins up and tears
 down its own SurrealDB container.
 
@@ -190,8 +190,21 @@ cargo run --example fanout
 
 # MPMC worker pool: M async workers clone inbox() and compete for a burst,
 # plus a blocking handler calling recv_blocking() on spawn_blocking.
+# spawn_blocking is for blocking I/O.
 cargo run --example worker_pool
+
+# Compute handler on a caller-owned rayon pool (tokio-rayon, dev-dependency
+# only): async workers pull from inbox() and await AsyncThreadPool::spawn_async
+# under a Semaphore of MAX_IN_FLIGHT permits. Exits non-zero unless every job
+# ran on a `rayon-handler-` thread, at most MAX_IN_FLIGHT ran at once, and
+# every sequence number sent was handled exactly once. Rayon is for compute.
+cargo run --example rayon_handler
 ```
+
+| Example | Handler work | Where it runs |
+|---|---|---|
+| `worker_pool` | blocking I/O | `tokio::task::spawn_blocking` |
+| `rayon_handler` | compute | a caller-owned `rayon::ThreadPool` via `tokio-rayon` |
 
 ### Lifecycle / shutdown
 
@@ -215,6 +228,10 @@ cargo run --example graceful_shutdown
 cargo run --example parent_token
 ```
 
+## Worker stack size
+
+tokio sizes a worker thread's stack from `Builder::thread_stack_size` when it is set, else from the `RUST_MIN_STACK` environment variable, else from std's default, which is 2 MiB on Linux; some other Unix targets differ (tokio 1.54.1 `src/runtime/blocking/pool.rs:516-517`; std 1.99.1 `library/std/src/thread/lifecycle.rs:37` and `library/std/src/sys/thread/unix.rs:31`). This repo sets `RUST_MIN_STACK = "10485760"` in `.cargo/config.toml`, and the unit tests, which run the `kv-mem` engine, pass with that 10 MiB stack. That file applies only to cargo runs in this repo, so an embedder of `mem://` sets `thread_stack_size` on its runtime, or sets `RUST_MIN_STACK`. Measured on 2026-11-30: three self-terminating examples, `worker_pool`, `messaging` and `fanout`, completed outside cargo without `RUST_MIN_STACK` over `ws://` in debug and release builds, and an embedded `mem://` engine overflowed a 2 MiB worker stack in a debug build.
+
 ## Patterns Demonstrated
 
 This repo is the reference implementation for several transferable patterns:
@@ -223,7 +240,6 @@ This repo is the reference implementation for several transferable patterns:
 - **Library-first async lifecycle**. Expose `CancellationToken` + `TaskTracker`, not `SubsystemHandle`, and let callers wire their top-level shutdown. `Coalition::new` has a readiness handshake for subscription-registering spawns. The integration test uses `DropGuard` for panic-safe container teardown.
 - **Raw-identifier fields**. At SurrealDB 4.0.0 the `SurrealValue` derive strips `r#`, so `r#in` decodes from the key `in` with no attribute. The integration test decodes `Message` this way.
 - **Edge pointers**. At SurrealDB 4.0.0 a bare `SELECT *` on a `RELATE`-created edge returns `in` and `out`, as the integration test asserts. The wake-up subscription reads only `LIVE SELECT id`, and the durable bus reads `in` and `out` from `SHOW CHANGES` changeset records.
-- **Worker stack size**. A debug build that runs the `kv-mem` engine can overflow the default thread stack, and the unit tests pass with a 10 MiB stack. This repo sets `RUST_MIN_STACK = "10485760"` in `.cargo/config.toml`. That file applies only to cargo runs in this repo, so a consumer that embeds `kv-mem` sets its own stack size.
 - **Sync/async delivery bus**. Each agent forwards durable-log messages, delivered via catch-up, onto a shared bounded [async-channel](https://crates.io/crates/async-channel) MPMC channel as `Delivery<T> { recipient, message }`. Consume with `coalition.inbox()`. Clone it for multiple workers, or call `recv_blocking()` from a synchronous agent handler on a blocking thread (see `examples/worker_pool.rs`). This is the seam that a framework hangs agent logic off of.
 - **Validate at the boundary, parameterize at the query**. `Agent::new` validates agent names (`InvalidAgentName`). The LIVE query binds them as `$owner` in place of interpolation, so a name can never alter the SQL. `Agent::send` makes sure that the recipient exists (`UnknownRecipient`) in place of writing a dangling edge.
 

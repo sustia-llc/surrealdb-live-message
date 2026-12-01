@@ -8,7 +8,7 @@ messaging over SurrealDB graph edges + LIVE queries. `src/main.rs` is a binary e
 ## Build & Test
 
 - Integration tests require **Docker**. `sdb_server.rs` spins up a SurrealDB container via `bollard`.
-- Run: `cargo test --test integration_test` (the Docker-backed integration test).
+- Run: `cargo test --test integration_test` (the Docker-backed integration test). Its one test, `test_agent_messaging`, runs on a multi-thread runtime with 2 workers (`#[tokio::test(flavor = "multi_thread", worker_threads = 2)]`) and asserts that flavor first.
 - Deterministic unit tests (no Docker) live in `src/subsystems/agents.rs` (the
   `await_ready` handshake-error seam): `cargo test --lib`.
 - `tests/compile_fail.rs` (no Docker) is a `trybuild` test: an exhaustive `match` on `Error` outside the crate must not compile. Run: `cargo test --test compile_fail`.
@@ -18,7 +18,7 @@ messaging over SurrealDB graph edges + LIVE queries. `src/main.rs` is a binary e
 - `.cargo/config.toml` sets `RUST_MIN_STACK` to 10 MiB for spawned threads, test threads among them. Cargo reads this file from its working directory, not from `--manifest-path`. Run cargo from the checkout root, for example `env -C <checkout> cargo test --lib`.
 - Every integration run uses the container name `sdb_container` and host port 8000 (`config/default.toml`). `SurrealDBContainer::start_and_wait` (`src/sdb_server.rs`) force-removes a container with that name before it starts its own. So two concurrent runs on one host break each other.
 - If more than one integration run can start on one host, run each one under one lock: `flock ~/.cache/cargo/slm-docker.lock cargo test --test integration_test`. Run a `docker stop` or `docker rm` of `sdb_container` under the same lock.
-- If another process holds port 8000, set a different port: `SDB__PORT=8001 cargo test --test integration_test`.
+- If another process holds port 8000, set a different port in both the container and the client endpoint: `SDB__PORT=8001 SDB__ENDPOINT=ws://127.0.0.1:8001 cargo test --test integration_test`. `SDB__PORT` alone moves the container, and the client still connects to `ws://127.0.0.1:8000` (`config/default.toml`).
 
 ## SurrealDB SDK gotchas (do not regress)
 
@@ -43,6 +43,7 @@ These are diagnosed fixes, and tests lock them in. See the docstrings in `src/me
 
 - Agent `listen_loop`s send each message that their catch-up reads onto a shared **async-channel MPMC** channel as `Delivery<T> { recipient, message }`.
 - Consume via `coalition.inbox()`, an `async_channel::Receiver`. Clone it for multiple workers. Sync handlers call `recv_blocking()` on a blocking thread.
+- A handler is placed by its kind of work. Compute goes to a caller-owned rayon pool through `tokio-rayon` (`examples/rayon_handler.rs`, a dev-dependency only). Blocking I/O goes to `spawn_blocking` (`examples/worker_pool.rs`).
 - The bus is `async_channel::bounded(INBOX_CAPACITY=256)`. For backpressure, `send` waits while the bus is full.
 - The bus closes once all agents shut down. `recv()` then returns the queued deliveries, then `Err(RecvError)`.
 
@@ -53,7 +54,7 @@ These are diagnosed fixes, and tests lock them in. See the docstrings in `src/me
 - Each listen-loop signals after its first LIVE subscribe and its first catch-up page query succeed.
 - An error before then is logged with its source chain and sent on the ready channel (`oneshot::Sender<Result<()>>`), so `Coalition::new` returns that error.
 - Each loop then holds at its ready point. `Coalition::new` sends the start signal once it has every ready signal.
-- So no delivery reaches the bus before `Coalition::new` returns `Ok`.
+- So no delivery reaches the bus before `Coalition::new` sends the start signal.
 - A failed `Coalition::new` moves no cursor past a message that was not on the bus (`scenario_failed_new_keeps_backlog`).
 - A backlog larger than the bus does not block `Coalition::new` (`scenario_startup_backlog`).
 
@@ -75,7 +76,7 @@ These are diagnosed fixes, and tests lock them in. See the docstrings in `src/me
 - For names that pass validation, a token cancelled before every loop is ready returns `Error::Cancelled { agent }`. The exception is that the waits see another sent error or `ListenLoopDropped`.
 - `agent` is `None` for a cancel that `build` finds before any database call (`scenario_cancelled_parent_makes_no_db_call`).
 - `agent` is `None` for a cancel found after the readiness waits end in `Ok` or `ReadyTimeout` (`scenario_cancel_after_ready_before_start`).
-- `agent` is `Some(name)` for a cancel that interrupts that agent's `Agent::new` or loop startup (`scenario_cancel_during_first_page`).
+- `agent` is `Some(name)` for a cancel that interrupts that agent's `Agent::new` or loop startup (`scenario_cancel_during_first_page`, `scenario_cancel_during_stalled_agent_create`).
 - A loop sends `Cancelled` on its ready channel before any cleanup await.
 - `ListenLoopDropped` means only that a loop ended without a ready signal and without a cancel.
 - The readiness waits start after the last `Agent::new` call. The first error a loop sent that those waits see (including `Cancelled`) ends them. That error is returned after the teardown, in preference to `ReadyTimeout` and `ListenLoopDropped`. Among those two, the one for the earliest name wins.
@@ -117,7 +118,7 @@ Malformed data is one rule: log at error level and skip. The rule covers these c
 
 `delete` and `define_table` ops, and messages for other agents, are skipped without a log.
 
-Integration scenarios `scenario_startup_backlog`, `scenario_full_bus_shutdown_and_replay`, `scenario_stop_mid_changeset`, `scenario_cancel_during_first_page`, `scenario_drop_cancels`, `scenario_malformed_cursor`, and `scenario_wake_during_pass` lock this in.
+Integration scenarios `scenario_startup_backlog`, `scenario_full_bus_shutdown_and_replay`, `scenario_stop_mid_changeset`, `scenario_drop_cancels`, `scenario_malformed_cursor`, and `scenario_wake_during_pass` lock this in.
 
 ### Production top-level shutdown
 
@@ -132,7 +133,7 @@ Production shutdown lives in `examples/`, not in `main.rs`, which is the minimal
 ## Conventions
 
 - Library code returns a typed **`thiserror`** enum: `crate::error::Error` / `crate::error::Result`.
-- `anyhow` is used **only** in `src/main.rs` and `tests/`. Its `?` absorbs `Error` via the blanket `From`.
+- `anyhow` is used **only** in `src/main.rs`, `examples/` and `tests/`. Its `?` absorbs `Error` via the blanket `From`.
 - No `unwrap()` in library code.
 - `.expect()` appears at fatal startup points: `settings::SETTINGS`, `sdb::client`, `sdb_task`.
 - `.expect("invariant: …")` is the other allowed form. Use it where a precondition makes the other branch unreachable. State that precondition in the message.

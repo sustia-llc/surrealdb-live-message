@@ -5060,7 +5060,7 @@ dependencies = [
 
 [[package]]
 name = "surrealdb_live_message"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -5075,6 +5075,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-graceful-shutdown",
+ "tokio-rayon",
  "tokio-stream",
  "tokio-util",
  "tracing",
@@ -5370,6 +5371,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.9",
+]
+
+[[package]]
+name = "tokio-rayon"
+version = "2.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7cf33a76e0b1dd03b778f83244137bd59887abf25c0e87bc3e7071105f457693"
+dependencies = [
+ "rayon",
+ "tokio",
 ]
 
 [[package]]

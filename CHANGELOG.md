@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.2] - 2026-11-30
+
+### Added
+
+- `examples/rayon_handler.rs`: async workers hand each delivery to a
+  caller-owned rayon pool through `tokio-rayon`, with a `Semaphore` bounding
+  the jobs in flight. The example exits non-zero unless every job ran once, on
+  a pool thread, within the bound. `tokio-rayon` is a new dev-dependency.
+- An integration scenario: a parent cancel during a stalled `Agent::new`
+  returns `Cancelled { agent: Some(<that agent>) }` within 7 s of the cancel,
+  with the agent's read stalled for 10 s (#12). Known gaps: #29.
+- A README section on the worker stack size.
+
+### Changed
+
+- The integration test runs on a multi-thread runtime with 2 workers, and
+  asserts both (#22).
+- CLAUDE.md and README: no delivery reaches the bus before `Coalition::new`
+  sends the start signal. The port override sets `SDB__ENDPOINT` together with
+  `SDB__PORT`.
+
 ## [0.8.1] - 2026-11-07
 
 ### Added
