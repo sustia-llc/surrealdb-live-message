@@ -64,7 +64,7 @@ Since the 2026-04 library-first refactor, the library exposes a `Coalition<T: Su
 **`Coalition<T>`** holds a registry, a `TaskTracker`, a root `CancellationToken` and a per-spawn `child_token()`. Its startup and shutdown follow these rules:
 
 - `new()` performs a oneshot readiness handshake with every listen loop before it returns, so the first `Agent::send` after `Coalition::new()` is guaranteed to be observed.
-- So no delivery reaches the bus before `Coalition::new` sends the start signal. Each loop waits at its ready point for a start signal, which `new()` sends once every loop is ready.
+- No delivery reaches the bus before `Coalition::new` sends the start signal. Each loop waits at its ready point for a start signal, which `new()` sends once every loop is ready. So no delivery is receivable before `new()` returns `Ok`, because only the returned `Coalition` holds the receiver.
 - A failed `new()` moves no cursor past a message that was not on the bus.
 - Each database call of `Agent::new`, each changefeed page among them, is bounded by the ready timeout (`Error::AgentCreateTimeout`).
 - Each listen-loop startup await is raced against the token and covered by the readiness wait (`Error::ReadyTimeout`). So a startup database call that never completes does not stop `new()` from returning an error.
@@ -230,7 +230,7 @@ cargo run --example parent_token
 
 ## Worker stack size
 
-tokio sizes a worker thread's stack from `Builder::thread_stack_size` when it is set, else from the `RUST_MIN_STACK` environment variable, else from std's default, which is 2 MiB on Unix (tokio 1.54.1 `src/runtime/blocking/pool.rs:516-517`; std 1.99.1 `library/std/src/thread/lifecycle.rs:37` and `library/std/src/sys/thread/unix.rs:31`). This repo sets `RUST_MIN_STACK = "10485760"` in `.cargo/config.toml`, and the unit tests, which run the `kv-mem` engine, pass with that 10 MiB stack. That file applies only to cargo runs in this repo, so an embedder of `mem://` sets `thread_stack_size` on its runtime, or sets `RUST_MIN_STACK`. Measured on 2026-11-30: three self-terminating examples, `worker_pool`, `messaging` and `fanout`, completed outside cargo without `RUST_MIN_STACK` over `ws://` in debug and release builds, and an embedded `mem://` engine overflowed a 2 MiB worker stack in a debug build.
+tokio sizes a worker thread's stack from `Builder::thread_stack_size` when it is set, else from the `RUST_MIN_STACK` environment variable, else from std's default, which is 2 MiB on Linux; some other Unix targets differ (tokio 1.54.1 `src/runtime/blocking/pool.rs:516-517`; std 1.99.1 `library/std/src/thread/lifecycle.rs:37` and `library/std/src/sys/thread/unix.rs:31`). This repo sets `RUST_MIN_STACK = "10485760"` in `.cargo/config.toml`, and the unit tests, which run the `kv-mem` engine, pass with that 10 MiB stack. That file applies only to cargo runs in this repo, so an embedder of `mem://` sets `thread_stack_size` on its runtime, or sets `RUST_MIN_STACK`. Measured on 2026-11-30: three self-terminating examples, `worker_pool`, `messaging` and `fanout`, completed outside cargo without `RUST_MIN_STACK` over `ws://` in debug and release builds, and an embedded `mem://` engine overflowed a 2 MiB worker stack in a debug build.
 
 ## Patterns Demonstrated
 

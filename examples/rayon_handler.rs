@@ -36,6 +36,7 @@ use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 use surrealdb_types::SurrealValue;
 use tokio::sync::{Semaphore, mpsc};
+use tokio::task::JoinHandle;
 use tokio::time::{Duration, Instant, sleep, timeout, timeout_at};
 use tokio_rayon::{AsyncThreadPool, rayon};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -56,6 +57,7 @@ const THREAD_PREFIX: &str = "rayon-handler-";
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const HANDLE_TIMEOUT: Duration = Duration::from_secs(15);
 const JOIN_TIMEOUT: Duration = Duration::from_secs(10);
+const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Serialize, Deserialize, SurrealValue)]
 pub struct Job {
@@ -112,7 +114,8 @@ async fn main() -> anyhow::Result<()> {
     let mut sdb_handle = tracker.spawn(async move { sdb::sdb_task(sdb_token).await });
     tracker.close();
 
-    // Every path out of `body` reaches the teardown below it.
+    // Every path out of `body` reaches the teardown below it, and `run` shuts
+    // its coalition down on every path after the coalition is built.
     let mut sdb_seen = false;
     let body = async {
         tokio::select! {
@@ -136,24 +139,37 @@ async fn main() -> anyhow::Result<()> {
     };
     let outcome = body.await;
 
+    // Teardown: each wait is bounded by TEARDOWN_TIMEOUT.
     token.cancel();
-    let sdb_failure = if sdb_seen {
-        None
-    } else {
-        match sdb_handle.await {
-            Ok(Ok(())) => None,
-            Ok(Err(e)) => Some(format!("sdb_task failed: {:#}", anyhow::Error::new(e))),
-            Err(e) => Some(format!("sdb_task panicked: {e}")),
+    let mut teardown_failures = Vec::new();
+    if !sdb_seen {
+        match timeout(TEARDOWN_TIMEOUT, &mut sdb_handle).await {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(e))) => {
+                teardown_failures.push(format!("sdb_task failed: {:#}", anyhow::Error::new(e)))
+            }
+            Ok(Err(e)) => teardown_failures.push(format!("sdb_task panicked: {e}")),
+            Err(_elapsed) => {
+                teardown_failures.push(format!("sdb_task did not stop within {TEARDOWN_TIMEOUT:?}"))
+            }
         }
-    };
-    tracker.wait().await;
+    }
+    if timeout(TEARDOWN_TIMEOUT, tracker.wait()).await.is_err() {
+        teardown_failures.push(format!(
+            "the task tracker did not drain within {TEARDOWN_TIMEOUT:?}"
+        ));
+    }
 
     let Outcome {
         mut failures,
         peak,
         handled,
-    } = outcome?;
-    failures.extend(sdb_failure);
+    } = match outcome {
+        Ok(outcome) => outcome,
+        Err(e) if teardown_failures.is_empty() => return Err(e),
+        Err(e) => return Err(e.context(teardown_failures.join("; "))),
+    };
+    failures.extend(teardown_failures);
     if !failures.is_empty() {
         anyhow::bail!("rayon_handler: {}", failures.join("; "));
     }
@@ -174,8 +190,17 @@ struct Outcome {
     handled: usize,
 }
 
+/// The async workers, the receiver of their results, and the results
+/// collected before the coalition shuts down.
+type Exchanged = (
+    Vec<JoinHandle<anyhow::Result<()>>>,
+    mpsc::UnboundedReceiver<Handled>,
+    Vec<Handled>,
+);
+
 /// Build the coalition, send the jobs, handle them on `pool`, shut the
-/// coalition down, and check the handled jobs.
+/// coalition down, and check the handled jobs. Once the coalition is built,
+/// it is shut down on every path out of this function.
 async fn run(
     pool: Arc<rayon::ThreadPool>,
     permits: Arc<Semaphore>,
@@ -185,6 +210,44 @@ async fn run(
         .await
         .context("failed to build coalition")?;
 
+    // Shutdown closes the bus, so every worker's recv() returns Err and the
+    // worker ends; the results it sent meanwhile are still read below.
+    let exchanged = exchange(&coalition, pool, permits, in_flight.clone()).await;
+    coalition.shutdown().await;
+    let (workers, mut handled_rx, mut handled) = exchanged?;
+
+    // All joins share one deadline; a worker still running at it is aborted.
+    let mut failures = Vec::new();
+    let join_deadline = Instant::now() + JOIN_TIMEOUT;
+    for (id, mut w) in workers.into_iter().enumerate() {
+        match timeout_at(join_deadline, &mut w).await {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(e))) => failures.push(format!("async worker {id} failed: {e:#}")),
+            Ok(Err(e)) => failures.push(format!("async worker {id} panicked: {e}")),
+            Err(_elapsed) => {
+                w.abort();
+                failures.push(format!(
+                    "async worker {id} did not end within {JOIN_TIMEOUT:?} of the first join; aborted"
+                ));
+            }
+        }
+    }
+    while let Ok(h) = handled_rx.try_recv() {
+        handled.push(h);
+    }
+
+    let peak = in_flight.peak.load(Ordering::SeqCst);
+    Ok(verify(failures, peak, &handled))
+}
+
+/// Spawn the async workers on `coalition`'s inbox, send the jobs, and collect
+/// results until every sequence number is handled or `HANDLE_TIMEOUT` passes.
+async fn exchange(
+    coalition: &Coalition<Job>,
+    pool: Arc<rayon::ThreadPool>,
+    permits: Arc<Semaphore>,
+    in_flight: Arc<InFlight>,
+) -> anyhow::Result<Exchanged> {
     // Each async worker holds a permit from before `spawn_async` until the
     // job's result is back, so at most MAX_IN_FLIGHT jobs are on the pool.
     let (handled_tx, mut handled_rx) = mpsc::unbounded_channel::<Handled>();
@@ -241,29 +304,15 @@ async fn run(
             }
         }
     }
+    Ok((workers, handled_rx, handled))
+}
 
-    // Shutdown closes the bus, so every worker's recv() returns Err and the
-    // worker ends; the results it sent meanwhile are still read below. Each
-    // join waits at most JOIN_TIMEOUT.
-    coalition.shutdown().await;
-    let mut failures = Vec::new();
-    for (id, w) in workers.into_iter().enumerate() {
-        match timeout(JOIN_TIMEOUT, w).await {
-            Ok(Ok(Ok(()))) => {}
-            Ok(Ok(Err(e))) => failures.push(format!("async worker {id} failed: {e:#}")),
-            Ok(Err(e)) => failures.push(format!("async worker {id} panicked: {e}")),
-            Err(_elapsed) => failures.push(format!(
-                "async worker {id} did not end within {JOIN_TIMEOUT:?}"
-            )),
-        }
-    }
-    while let Ok(h) = handled_rx.try_recv() {
-        handled.push(h);
-    }
-
-    let peak = in_flight.peak.load(Ordering::SeqCst);
+/// Add to `failures` each check that `handled` and `peak` fail: a thread name
+/// without `THREAD_PREFIX`, a peak above `MAX_IN_FLIGHT`, and sequence numbers
+/// missing, repeated or never sent.
+fn verify(mut failures: Vec<String>, peak: usize, handled: &[Handled]) -> Outcome {
     let mut counts: BTreeMap<i64, usize> = BTreeMap::new();
-    for h in &handled {
+    for h in handled {
         *counts.entry(h.seq).or_default() += 1;
     }
     let off_pool: Vec<(i64, &str)> = handled
@@ -309,9 +358,9 @@ async fn run(
             "sequence numbers handled but never sent: {unexpected:?}"
         ));
     }
-    Ok(Outcome {
+    Outcome {
         failures,
         peak,
         handled: handled.len(),
-    })
+    }
 }

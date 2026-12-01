@@ -1241,7 +1241,8 @@ async fn scenario_stalled_agent_record_returns_create_timeout(db: &Surreal<any::
 
 /// **A cancel during a stalled `Agent::new` names that agent.** `cs_stall`
 /// exists, and reads of `agent:cs_stall` wait [`STALL_SECS`] on the server;
-/// a 1 s read of it must time out. `Coalition::new_with_parent` for
+/// a 1 s read of it must time out, and that read's stall is waited out.
+/// `Coalition::new_with_parent` for
 /// `cs_stall` with its parent cancelled 500 ms after the build starts returns
 /// `Cancelled` for `cs_stall` in less than 2 s.
 async fn scenario_cancel_during_stalled_agent_create(db: &Surreal<any::Any>) {
@@ -1253,15 +1254,17 @@ async fn scenario_cancel_during_stalled_agent_create(db: &Surreal<any::Any>) {
         .shutdown()
         .await;
     stall_reads(db, AGENT_TABLE, NAME, STALL_SECS).await;
+    let probe_start = tokio::time::Instant::now();
     let probe = timeout(
         Duration::from_secs(1),
         db.select::<Option<surrealdb_types::Value>>((AGENT_TABLE, NAME)),
     )
     .await;
-    assert!(
-        probe.is_err(),
-        "precondition: a read of agent:{NAME} must stall; it returned {probe:?}"
-    );
+    if probe.is_ok() {
+        remove_stall(db, AGENT_TABLE).await;
+        panic!("precondition: a read of agent:{NAME} must stall; it returned {probe:?}");
+    }
+    wait_out_stall(probe_start, STALL_SECS).await;
 
     let parent = CancellationToken::new();
     let began = tokio::time::Instant::now();

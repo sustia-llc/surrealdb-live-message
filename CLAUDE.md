@@ -118,7 +118,7 @@ Malformed data is one rule: log at error level and skip. The rule covers these c
 
 `delete` and `define_table` ops, and messages for other agents, are skipped without a log.
 
-Integration scenarios `scenario_startup_backlog`, `scenario_full_bus_shutdown_and_replay`, `scenario_stop_mid_changeset`, `scenario_cancel_during_first_page`, `scenario_drop_cancels`, `scenario_malformed_cursor`, and `scenario_wake_during_pass` lock this in.
+Integration scenarios `scenario_startup_backlog`, `scenario_full_bus_shutdown_and_replay`, `scenario_stop_mid_changeset`, `scenario_drop_cancels`, `scenario_malformed_cursor`, and `scenario_wake_during_pass` lock this in.
 
 ### Production top-level shutdown
 
