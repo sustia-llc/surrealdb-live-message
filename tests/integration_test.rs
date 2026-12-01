@@ -40,8 +40,9 @@ async fn init_db(db: &Surreal<any::Any>) {
 /// - no `tokio-graceful-shutdown`, no `Toplevel`, no `SIGINT` self-kill,
 ///   no `tokio::join!` over parallel futures
 ///
-/// The test runs on a multi-thread runtime with 2 workers, and its first
-/// assertion is that `Handle::current().runtime_flavor()` is `MultiThread`.
+/// The test runs on a multi-thread runtime with 2 workers. Its first
+/// assertions are that `Handle::current().runtime_flavor()` is `MultiThread`
+/// and that `Handle::current().metrics().num_workers()` is 2.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_agent_messaging() {
     let flavor = tokio::runtime::Handle::current().runtime_flavor();
@@ -49,6 +50,11 @@ async fn test_agent_messaging() {
         flavor,
         RuntimeFlavor::MultiThread,
         "test_agent_messaging must run on a multi-thread runtime; runtime_flavor() is {flavor:?}"
+    );
+    let workers = tokio::runtime::Handle::current().metrics().num_workers();
+    assert_eq!(
+        workers, 2,
+        "test_agent_messaging must run on 2 workers; num_workers() is {workers}"
     );
     logger::setup();
 
@@ -1239,16 +1245,17 @@ async fn scenario_stalled_agent_record_returns_create_timeout(db: &Surreal<any::
     }
 }
 
-/// **A cancel during a stalled `Agent::new` names that agent.** `cs_stall`
-/// exists, and reads of `agent:cs_stall` wait [`STALL_SECS`] on the server;
-/// a 1 s read of it must time out, and that read's stall is waited out.
-/// `Coalition::new_with_parent` for
-/// `cs_stall` with its parent cancelled 500 ms after the build starts returns
-/// `Cancelled` for `cs_stall` in less than 2 s.
+/// **A cancel during a stalled `Agent::new` names that agent.** `cs_ok` and
+/// `cs_stall` exist, and reads of `agent:cs_stall` wait [`STALL_SECS`] on the
+/// server; a 1 s read of it must time out, and that read's stall is waited
+/// out. `Coalition::new_with_parent` for `cs_ok` then `cs_stall`, with its
+/// parent cancelled 500 ms after the build starts, returns `Cancelled` for
+/// `cs_stall`, the second name, in less than 2 s.
 async fn scenario_cancel_during_stalled_agent_create(db: &Surreal<any::Any>) {
     const NAME: &str = "cs_stall";
     const BOUND: Duration = Duration::from_secs(2);
-    Coalition::<ChatMessage>::new(vec![NAME.to_string()])
+    let names = || vec!["cs_ok".to_string(), NAME.to_string()];
+    Coalition::<ChatMessage>::new(names())
         .await
         .expect("round-0 coalition")
         .shutdown()
@@ -1277,7 +1284,7 @@ async fn scenario_cancel_during_stalled_agent_create(db: &Surreal<any::Any>) {
     };
     let result = timeout(
         Duration::from_secs(STALL_SECS + 3),
-        Coalition::<ChatMessage>::new_with_parent(vec![NAME.to_string()], &parent),
+        Coalition::<ChatMessage>::new_with_parent(names(), &parent),
     )
     .await;
     let elapsed = began.elapsed();
