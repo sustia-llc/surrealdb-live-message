@@ -64,7 +64,7 @@ Since the 2026-04 library-first refactor, the library exposes a `Coalition<T: Su
 **`Coalition<T>`** holds a registry, a `TaskTracker`, a root `CancellationToken` and a per-spawn `child_token()`. Its startup and shutdown follow these rules:
 
 - `new()` performs a oneshot readiness handshake with every listen loop before it returns, so the first `Agent::send` after `Coalition::new()` is guaranteed to be observed.
-- No delivery reaches the bus before `new()` returns `Ok`. Each loop waits at its ready point for a start signal, which `new()` sends once every loop is ready.
+- No delivery is receivable before `new()` returns `Ok`. Each loop waits at its ready point for a start signal, which `new()` sends once every loop is ready.
 - A failed `new()` moves no cursor past a message that was not on the bus.
 - Each database call of `Agent::new`, each changefeed page among them, is bounded by the ready timeout (`Error::AgentCreateTimeout`).
 - Each listen-loop startup await is raced against the token and covered by the readiness wait (`Error::ReadyTimeout`). So a startup database call that never completes does not stop `new()` from returning an error.
@@ -156,7 +156,7 @@ SELECT * FROM message;
 
 ## Examples
 
-`cargo run` (above) is the minimal demo, with bare `ctrl_c`. Seven runnable
+`cargo run` (above) is the minimal demo, with bare `ctrl_c`. Eight runnable
 examples live in `examples/`. Each needs Docker, and each spins up and tears
 down its own SurrealDB container.
 
@@ -190,8 +190,21 @@ cargo run --example fanout
 
 # MPMC worker pool: M async workers clone inbox() and compete for a burst,
 # plus a blocking handler calling recv_blocking() on spawn_blocking.
+# spawn_blocking is for blocking I/O.
 cargo run --example worker_pool
+
+# Compute handler on a caller-owned rayon pool (tokio-rayon, dev-dependency
+# only): async workers pull from inbox() and await AsyncThreadPool::spawn_async
+# under a Semaphore of MAX_IN_FLIGHT permits. Exits non-zero unless every job
+# ran on a `rayon-handler-` thread, at most MAX_IN_FLIGHT ran at once, and
+# every sequence number sent was handled exactly once. Rayon is for compute.
+cargo run --example rayon_handler
 ```
+
+| Example | Handler work | Where it runs |
+|---|---|---|
+| `worker_pool` | blocking I/O | `tokio::task::spawn_blocking` |
+| `rayon_handler` | compute | a caller-owned `rayon::ThreadPool` via `tokio-rayon` |
 
 ### Lifecycle / shutdown
 
@@ -214,6 +227,12 @@ cargo run --example graceful_shutdown
 # sdb token is kept independent so the DB outlives the coalition drain.
 cargo run --example parent_token
 ```
+
+## Worker stack size
+
+- tokio sizes a worker thread's stack from `Builder::thread_stack_size` when it is set, else from the `RUST_MIN_STACK` environment variable, else 2 MiB. Measurement: tokio 1.54.1 passes a stack size to the worker's `std::thread::Builder` only when `thread_stack_size` is set (`src/runtime/blocking/pool.rs:516-517`). std (Rust 1.99.1) then reads `RUST_MIN_STACK` (`library/std/src/thread/lifecycle.rs:37`), with a default of `2 * 1024 * 1024` on Linux (`library/std/src/sys/thread/unix.rs:31`). A tokio worker task that used 4932 KiB of stack aborted with `thread 'tokio-rt-worker' has overflowed its stack` with `RUST_MIN_STACK` unset, and completed with `RUST_MIN_STACK=10485760` and with `thread_stack_size` set (2026-11-30).
+- The three self-terminating examples `worker_pool`, `messaging` and `fanout` completed outside cargo, without `RUST_MIN_STACK`, in debug and release builds, over `ws://`. Measurement: each binary was run directly from the target directory with `RUST_MIN_STACK` removed from its environment, against the test container. Each run exited 0 and printed no `overflowed its stack` line (2026-11-30).
+- An embedded `mem://` engine overflowed a 2 MiB worker stack in a debug build. So an embedder of `mem://` sets `thread_stack_size` on its runtime, or sets `RUST_MIN_STACK`. Measurement: a debug-build `mem://` connect plus `DEFINE` on a tokio worker with the default stack aborted with `thread 'tokio-rt-worker' has overflowed its stack`, and passed with `thread_stack_size` of 10 MiB (2026-11-30).
 
 ## Patterns Demonstrated
 

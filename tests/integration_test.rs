@@ -10,6 +10,7 @@ use surrealdb_live_message::message::{MESSAGE_TABLE, Message};
 use surrealdb_live_message::subsystems::agents::{AGENT_TABLE, Agent, Coalition, Delivery};
 use surrealdb_live_message::subsystems::sdb::{self, SurrealDBWrapper};
 use surrealdb_types::{RecordId, SurrealValue};
+use tokio::runtime::RuntimeFlavor;
 use tokio::time::{Duration, timeout};
 use tokio_util::{sync::CancellationToken, sync::DropGuard, task::TaskTracker};
 
@@ -38,8 +39,17 @@ async fn init_db(db: &Surreal<any::Any>) {
 ///   `coalition.shutdown().await` when assertions are done
 /// - no `tokio-graceful-shutdown`, no `Toplevel`, no `SIGINT` self-kill,
 ///   no `tokio::join!` over parallel futures
-#[tokio::test]
+///
+/// The test runs on a multi-thread runtime with 2 workers, and its first
+/// assertion is that `Handle::current().runtime_flavor()` is `MultiThread`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_agent_messaging() {
+    let flavor = tokio::runtime::Handle::current().runtime_flavor();
+    assert_eq!(
+        flavor,
+        RuntimeFlavor::MultiThread,
+        "test_agent_messaging must run on a multi-thread runtime; runtime_flavor() is {flavor:?}"
+    );
     logger::setup();
 
     // Harness-level cancellation — one root token drives everything.
@@ -218,6 +228,7 @@ async fn test_agent_messaging() {
     scenario_cancelled_parent_makes_no_db_call(db).await;
     scenario_stalled_startup_returns_ready_timeout(db).await;
     scenario_stalled_agent_record_returns_create_timeout(db).await;
+    scenario_cancel_during_stalled_agent_create(db).await;
     scenario_dropped_new_cancels_loops(db).await;
     scenario_cancel_after_ready_before_start(db).await;
     scenario_failed_new_keeps_backlog(db).await;
@@ -1228,6 +1239,64 @@ async fn scenario_stalled_agent_record_returns_create_timeout(db: &Surreal<any::
     }
 }
 
+/// **A cancel during a stalled `Agent::new` names that agent.** `cs_stall`
+/// exists, and reads of `agent:cs_stall` wait [`STALL_SECS`] on the server.
+/// `Coalition::new_with_parent` for `cs_stall` with its parent cancelled
+/// 500 ms after the build starts returns `Cancelled` for `cs_stall`, in less
+/// than [`STALL_SECS`].
+async fn scenario_cancel_during_stalled_agent_create(db: &Surreal<any::Any>) {
+    const NAME: &str = "cs_stall";
+    Coalition::<ChatMessage>::new(vec![NAME.to_string()])
+        .await
+        .expect("round-0 coalition")
+        .shutdown()
+        .await;
+    stall_reads(db, AGENT_TABLE, NAME, STALL_SECS).await;
+
+    let parent = CancellationToken::new();
+    let began = tokio::time::Instant::now();
+    let canceller = {
+        let parent = parent.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep_until(began + Duration::from_millis(500)).await;
+            parent.cancel();
+        })
+    };
+    let result = timeout(
+        Duration::from_secs(STALL_SECS),
+        Coalition::<ChatMessage>::new_with_parent(vec![NAME.to_string()], &parent),
+    )
+    .await;
+    let elapsed = began.elapsed();
+    remove_stall(db, AGENT_TABLE).await;
+    wait_out_stall(began, STALL_SECS).await;
+    canceller.await.expect("the canceller task panicked");
+    let result = result.unwrap_or_else(|_| {
+        panic!(
+            "Coalition::new_with_parent did not return within {STALL_SECS} s after a cancel \
+             during a stalled agent read ({elapsed:?})"
+        )
+    });
+    assert!(
+        elapsed < Duration::from_secs(STALL_SECS),
+        "the cancel must interrupt the stalled agent read: the build took {elapsed:?}, the \
+         stall {STALL_SECS} s"
+    );
+    match result {
+        Err(Error::Cancelled { agent }) => assert_eq!(
+            agent.as_deref(),
+            Some(NAME),
+            "Cancelled must name {NAME}, cancelled during its stalled Agent::new; got agent \
+             {agent:?}"
+        ),
+        Err(e) => panic!("expected Cancelled for {NAME}, got {e:?}"),
+        Ok(c) => {
+            c.shutdown().await;
+            panic!("Coalition::new_with_parent returned Ok after its parent was cancelled");
+        }
+    }
+}
+
 /// **A cancel after every ready signal and before the start signal returns
 /// `Cancelled`.** `ca_b`'s cursor read waits 3 s on the server. The
 /// `Coalition::new_with_parent` future for `ca_b` then `ca_a` is polled until
@@ -1411,7 +1480,8 @@ async fn scenario_lost_cursor_replays_backlog(db: &Surreal<any::Any>) {
 /// `Coalition::new_with_parent` for `pq_sink` is polled while the server's
 /// live-query count is read back to back; once `pq_sink`'s live query is
 /// registered, the parent is cancelled, and the future returns `Cancelled`
-/// for `pq_sink` within 10 s.
+/// for `pq_sink` within 10 s. Afterwards the position of `cursor:pq_sink`
+/// (versionstamp and change index) equals the one read before the build.
 async fn scenario_cancel_during_first_page(db: &Surreal<any::Any>) {
     const TRAFFIC: usize = 1_000;
     Coalition::<ChatMessage>::new(vec![
@@ -1429,9 +1499,10 @@ async fn scenario_cancel_during_first_page(db: &Surreal<any::Any>) {
         .await
         .and_then(|r| r.check())
         .expect("other agents' traffic");
-    let (since, _) = cursor_position(db, "pq_sink")
+    let start = cursor_position(db, "pq_sink")
         .await
         .expect("pq_sink cursor");
+    let (since, _) = start;
     let began = tokio::time::Instant::now();
     let page: surrealdb_types::Value = db
         .query(format!(
@@ -1494,6 +1565,13 @@ async fn scenario_cancel_during_first_page(db: &Surreal<any::Any>) {
             panic!("Coalition::new returned Ok after its parent was cancelled");
         }
     }
+    let after = cursor_position(db, "pq_sink").await;
+    assert_eq!(
+        after,
+        Some(start),
+        "a cancel during pq_sink's first page must not move cursor:pq_sink: position \
+         {after:?} after the build, {start:?} before it"
+    );
 }
 
 /// Highest versionstamp in the `message` changefeed and the length of its
