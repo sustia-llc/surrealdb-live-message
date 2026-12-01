@@ -54,7 +54,7 @@ These are diagnosed fixes, and tests lock them in. See the docstrings in `src/me
 - Each listen-loop signals after its first LIVE subscribe and its first catch-up page query succeed.
 - An error before then is logged with its source chain and sent on the ready channel (`oneshot::Sender<Result<()>>`), so `Coalition::new` returns that error.
 - Each loop then holds at its ready point. `Coalition::new` sends the start signal once it has every ready signal.
-- So no delivery is receivable before `Coalition::new` returns `Ok`.
+- So no delivery reaches the bus before `Coalition::new` sends the start signal.
 - A failed `Coalition::new` moves no cursor past a message that was not on the bus (`scenario_failed_new_keeps_backlog`).
 - A backlog larger than the bus does not block `Coalition::new` (`scenario_startup_backlog`).
 
@@ -76,7 +76,7 @@ These are diagnosed fixes, and tests lock them in. See the docstrings in `src/me
 - For names that pass validation, a token cancelled before every loop is ready returns `Error::Cancelled { agent }`. The exception is that the waits see another sent error or `ListenLoopDropped`.
 - `agent` is `None` for a cancel that `build` finds before any database call (`scenario_cancelled_parent_makes_no_db_call`).
 - `agent` is `None` for a cancel found after the readiness waits end in `Ok` or `ReadyTimeout` (`scenario_cancel_after_ready_before_start`).
-- `agent` is `Some(name)` for a cancel that interrupts that agent's `Agent::new` or loop startup (`scenario_cancel_during_first_page`).
+- `agent` is `Some(name)` for a cancel that interrupts that agent's `Agent::new` or loop startup (`scenario_cancel_during_first_page`, `scenario_cancel_during_stalled_agent_create`).
 - A loop sends `Cancelled` on its ready channel before any cleanup await.
 - `ListenLoopDropped` means only that a loop ended without a ready signal and without a cancel.
 - The readiness waits start after the last `Agent::new` call. The first error a loop sent that those waits see (including `Cancelled`) ends them. That error is returned after the teardown, in preference to `ReadyTimeout` and `ListenLoopDropped`. Among those two, the one for the earliest name wins.
@@ -133,7 +133,7 @@ Production shutdown lives in `examples/`, not in `main.rs`, which is the minimal
 ## Conventions
 
 - Library code returns a typed **`thiserror`** enum: `crate::error::Error` / `crate::error::Result`.
-- `anyhow` is used **only** in `src/main.rs` and `tests/`. Its `?` absorbs `Error` via the blanket `From`.
+- `anyhow` is used **only** in `src/main.rs`, `examples/` and `tests/`. Its `?` absorbs `Error` via the blanket `From`.
 - No `unwrap()` in library code.
 - `.expect()` appears at fatal startup points: `settings::SETTINGS`, `sdb::client`, `sdb_task`.
 - `.expect("invariant: …")` is the other allowed form. Use it where a precondition makes the other branch unreachable. State that precondition in the message.

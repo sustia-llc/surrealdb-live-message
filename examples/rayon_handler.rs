@@ -36,7 +36,7 @@ use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 use surrealdb_types::SurrealValue;
 use tokio::sync::{Semaphore, mpsc};
-use tokio::time::{Duration, Instant, sleep, timeout_at};
+use tokio::time::{Duration, Instant, sleep, timeout, timeout_at};
 use tokio_rayon::{AsyncThreadPool, rayon};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
@@ -55,6 +55,7 @@ const THREAD_PREFIX: &str = "rayon-handler-";
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const HANDLE_TIMEOUT: Duration = Duration::from_secs(15);
+const JOIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Serialize, Deserialize, SurrealValue)]
 pub struct Job {
@@ -111,26 +112,75 @@ async fn main() -> anyhow::Result<()> {
     let mut sdb_handle = tracker.spawn(async move { sdb::sdb_task(sdb_token).await });
     tracker.close();
 
-    tokio::select! {
-        result = SurrealDBWrapper::wait_until_ready() => {
-            result.context("SurrealDB ready signal failed")?;
-        }
-        result = &mut sdb_handle => {
-            token.cancel();
-            match result {
-                Ok(Ok(())) => anyhow::bail!("sdb_task exited before signalling ready"),
-                Ok(Err(e)) => return Err(anyhow::Error::new(e).context("sdb_task failed during startup")),
-                Err(e)     => return Err(anyhow::Error::new(e).context("sdb_task panicked during startup")),
+    // Every path out of `body` reaches the teardown below it.
+    let mut sdb_seen = false;
+    let body = async {
+        tokio::select! {
+            result = SurrealDBWrapper::wait_until_ready() => {
+                result.context("SurrealDB ready signal failed")?;
+            }
+            result = &mut sdb_handle => {
+                sdb_seen = true;
+                match result {
+                    Ok(Ok(())) => anyhow::bail!("sdb_task exited before signalling ready"),
+                    Ok(Err(e)) => return Err(anyhow::Error::new(e).context("sdb_task failed during startup")),
+                    Err(e)     => return Err(anyhow::Error::new(e).context("sdb_task panicked during startup")),
+                }
+            }
+            _ = sleep(STARTUP_TIMEOUT) => {
+                anyhow::bail!("SurrealDB not ready within {STARTUP_TIMEOUT:?}");
             }
         }
-        _ = sleep(STARTUP_TIMEOUT) => {
-            token.cancel();
-            tracker.wait().await;
-            anyhow::bail!("SurrealDB not ready within {STARTUP_TIMEOUT:?}");
-        }
-    }
-    tracing::info!("SurrealDB ready.");
+        tracing::info!("SurrealDB ready.");
+        run(pool, permits, in_flight).await
+    };
+    let outcome = body.await;
 
+    token.cancel();
+    let sdb_failure = if sdb_seen {
+        None
+    } else {
+        match sdb_handle.await {
+            Ok(Ok(())) => None,
+            Ok(Err(e)) => Some(format!("sdb_task failed: {:#}", anyhow::Error::new(e))),
+            Err(e) => Some(format!("sdb_task panicked: {e}")),
+        }
+    };
+    tracker.wait().await;
+
+    let Outcome {
+        mut failures,
+        peak,
+        handled,
+    } = outcome?;
+    failures.extend(sdb_failure);
+    if !failures.is_empty() {
+        anyhow::bail!("rayon_handler: {}", failures.join("; "));
+    }
+    tracing::info!(
+        peak,
+        handled,
+        "rayon_handler verified: every job ran once on the pool, peak in flight {peak} of {MAX_IN_FLIGHT}"
+    );
+    tracing::info!("stopped cleanly");
+    Ok(())
+}
+
+/// The result of [`run`]: the failed checks, the peak in-flight count, and
+/// the number of jobs handled.
+struct Outcome {
+    failures: Vec<String>,
+    peak: usize,
+    handled: usize,
+}
+
+/// Build the coalition, send the jobs, handle them on `pool`, shut the
+/// coalition down, and check the handled jobs.
+async fn run(
+    pool: Arc<rayon::ThreadPool>,
+    permits: Arc<Semaphore>,
+    in_flight: Arc<InFlight>,
+) -> anyhow::Result<Outcome> {
     let coalition = Coalition::<Job>::new(vec![SENDER.to_string(), SINK.to_string()])
         .await
         .context("failed to build coalition")?;
@@ -155,7 +205,7 @@ async fn main() -> anyhow::Result<()> {
                 let handled = pool.spawn_async(move || handle(seq, &in_flight)).await;
                 drop(permit);
                 if handled_tx.send(handled).is_err() {
-                    break;
+                    anyhow::bail!("the results channel is closed; seq {seq} was not recorded");
                 }
             }
             anyhow::Ok(())
@@ -193,21 +243,23 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // Shutdown closes the bus, so every worker's recv() returns Err and the
-    // worker ends; the results it sent meanwhile are still read below.
+    // worker ends; the results it sent meanwhile are still read below. Each
+    // join waits at most JOIN_TIMEOUT.
     coalition.shutdown().await;
     let mut failures = Vec::new();
-    for w in workers {
-        match w.await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => failures.push(format!("an async worker failed: {e:#}")),
-            Err(e) => failures.push(format!("an async worker panicked: {e}")),
+    for (id, w) in workers.into_iter().enumerate() {
+        match timeout(JOIN_TIMEOUT, w).await {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(e))) => failures.push(format!("async worker {id} failed: {e:#}")),
+            Ok(Err(e)) => failures.push(format!("async worker {id} panicked: {e}")),
+            Err(_elapsed) => failures.push(format!(
+                "async worker {id} did not end within {JOIN_TIMEOUT:?}"
+            )),
         }
     }
-    while let Some(h) = handled_rx.recv().await {
+    while let Ok(h) = handled_rx.try_recv() {
         handled.push(h);
     }
-    token.cancel();
-    tracker.wait().await;
 
     let peak = in_flight.peak.load(Ordering::SeqCst);
     let mut counts: BTreeMap<i64, usize> = BTreeMap::new();
@@ -257,14 +309,9 @@ async fn main() -> anyhow::Result<()> {
             "sequence numbers handled but never sent: {unexpected:?}"
         ));
     }
-    if !failures.is_empty() {
-        anyhow::bail!("rayon_handler: {}", failures.join("; "));
-    }
-    tracing::info!(
+    Ok(Outcome {
+        failures,
         peak,
-        handled = handled.len(),
-        "rayon_handler verified: every job ran once on the pool, peak in flight {peak} of {MAX_IN_FLIGHT}"
-    );
-    tracing::info!("stopped cleanly");
-    Ok(())
+        handled: handled.len(),
+    })
 }
